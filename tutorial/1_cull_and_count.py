@@ -1,0 +1,286 @@
+import torch
+import warp as wp
+import viser
+import nerfview
+import numpy as np
+import time
+
+from scipy.spatial.transform import Rotation as R
+
+from gs_warp.utils import math_torch, math_warp
+from gs_warp.utils.vis import draw_keypoints, draw_bounding_boxes
+
+wp.init()
+
+ALPHA_THRESHOLD = 1.0 / 255.0
+RADIUS_CLIP = 3.0
+
+@wp.kernel(enable_backward=False)
+def project_cull_and_count_kernel(
+    # inputs
+    means_world: wp.array(dtype=wp.vec3),
+    quats: wp.array(dtype=wp.quat),
+    scales: wp.array(dtype=wp.vec3),
+    opacities: wp.array(dtype=wp.float32), # [n_gaussians]
+    Ks: wp.array(dtype=wp.mat33), # intrinsic matrix
+    camera_positions: wp.array(dtype=wp.vec3),
+    camera_quats: wp.array(dtype=wp.quat),
+    width: int,
+    height: int,
+    tile_size: int,
+    # outputs
+    means_camera: wp.array(dtype=wp.vec3, ndim=2), # [n_cameras, n_gaussians]
+    means_screen: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
+    cov3ds_world: wp.array(dtype=wp.mat33, ndim=2), # [n_cameras, n_gaussians]
+    cov2ds_screen: wp.array(dtype=wp.mat22, ndim=2), # [n_cameras, n_gaussians]
+    bbox_mins: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
+    bbox_maxs: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
+    tiles_touched: wp.array(dtype=wp.int32, ndim=2), # [n_cameras, n_gaussians]
+    tile_mins: wp.array(dtype=wp.vec2i, ndim=2), # [n_cameras, n_gaussians]
+    tile_maxs: wp.array(dtype=wp.vec2i, ndim=2), # [n_cameras, n_gaussians]
+):
+    cid, gid = wp.tid()
+    mean_world = means_world[gid]
+    quat = quats[gid]
+    scale = scales[gid]
+    opacity = opacities[gid]
+
+    camera_position = camera_positions[cid]
+    camera_quat = camera_quats[cid]
+    camera_mat = wp.quat_to_matrix(camera_quat)
+    K = Ks[cid]
+    fx = K[0, 0]
+    fy = K[1, 1]
+    tan_half_fov_x = wp.atan(wp.float32(width) / (2.0 * fx))
+    tan_half_fov_y = wp.atan(wp.float32(height) / (2.0 * fy))
+
+    cov3d_world = math_warp.compute_cov3d_world(quat, scale)
+    cov3d_camera = wp.transpose(camera_mat) @ cov3d_world @ camera_mat
+    mean_camera = wp.quat_rotate_inv(camera_quat, mean_world - camera_position)
+    
+    # beyond near/far plane
+    if mean_camera.z < 0.2 or mean_camera.z > 50.0:
+        tiles_touched[cid, gid] = 0
+        return
+    
+    mean_screen = math_warp.camera2screen(mean_camera, K)
+    cov2d_screen = math_warp.compute_cov2d_screen(
+        mean_camera,
+        cov3d_camera,
+        K,
+        tan_half_fov_x,
+        tan_half_fov_y,
+        width,
+        height,
+    )
+    
+    # write outputs
+    means_camera[cid, gid] = mean_camera
+    means_screen[cid, gid] = mean_screen
+    cov3ds_world[cid, gid] = cov3d_world
+    cov2ds_screen[cid, gid] = cov2d_screen
+
+    # method 3: with opacity awareness, even tighter
+    extend = 3.33
+    opacity_ratio = wp.max(opacity, ALPHA_THRESHOLD) / ALPHA_THRESHOLD # avoid sqrt of negative number
+    extend = wp.min(extend, wp.sqrt(2.0 * wp.log(opacity_ratio + 1e-6)))
+    radius_x = wp.ceil(extend * wp.sqrt(cov2d_screen[0, 0]))
+    radius_y = wp.ceil(extend * wp.sqrt(cov2d_screen[1, 1]))
+
+    if radius_x <= RADIUS_CLIP and radius_y <= RADIUS_CLIP:
+        tiles_touched[cid, gid] = 0
+        return
+    
+    bbox_min = mean_screen - wp.vec2(radius_x, radius_y)
+    bbox_max = mean_screen + wp.vec2(radius_x, radius_y)
+
+    if (mean_screen.x + radius_x <= 0 
+        or mean_screen.x - radius_x >= width 
+        or mean_screen.y + radius_y <= 0 
+        or mean_screen.y - radius_y >= height):
+        tiles_touched[cid, gid] = 0 
+        return
+    
+    tile_size_f = wp.float32(tile_size)
+    num_tiles_x = wp.int32((width + tile_size - 1) / tile_size)
+    num_tiles_y = wp.int32((height + tile_size - 1) / tile_size)
+
+    tile_x_start = wp.max(0, wp.int32(bbox_min.x / tile_size_f))
+    tile_x_end = wp.min(num_tiles_x, wp.int32((bbox_max.x + tile_size_f - 1.0) / tile_size_f))
+    tile_y_start = wp.max(0, wp.int32(bbox_min.y / tile_size_f))
+    tile_y_end = wp.min(num_tiles_y, wp.int32((bbox_max.y + tile_size_f - 1.0) / tile_size_f))
+    
+    bbox_mins[cid, gid] = bbox_min
+    bbox_maxs[cid, gid] = bbox_max
+    tiles_touched[cid, gid] = (tile_x_end - tile_x_start) * (tile_y_end - tile_y_start)
+    tile_mins[cid, gid] = wp.vec2i(tile_x_start, tile_y_start)
+    tile_maxs[cid, gid] = wp.vec2i(tile_x_end, tile_y_end)
+
+
+class GaussianSplattingRenderer:
+    def __init__(
+        self,
+        means: torch.Tensor,
+        quats: torch.Tensor,
+        scales: torch.Tensor,
+        colors: torch.Tensor,
+        opacities: torch.Tensor,
+        device: torch.device = torch.device("cuda"),
+    ):
+        self.means = means.to(device)
+        self.quats = quats.to(device)
+        self.scales = scales.to(device)
+        self.colors = colors.to(device)
+        self.opacities = opacities.to(device)
+        self.device = device
+
+    @property
+    def num_gaussians(self):
+        return self.means.shape[0]
+    
+    def render(
+        self,
+        camera_positions: torch.Tensor,
+        camera_quats: torch.Tensor,
+        Ks: torch.Tensor,
+        width: int,
+        height: int,
+        tile_size: int=16,
+    ):
+        num_cameras = camera_positions.shape[0]
+        
+        means_camera = torch.zeros((num_cameras, self.num_gaussians, 3), device=self.device)
+        means_screen = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
+        cov3ds_world = torch.zeros((num_cameras, self.num_gaussians, 3, 3), device=self.device)
+        cov2ds_screen = torch.zeros((num_cameras, self.num_gaussians, 2, 2), device=self.device)
+        bbox_mins = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
+        bbox_maxs = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
+        tiles_touched = torch.zeros((num_cameras, self.num_gaussians), dtype=torch.int32, device=self.device)
+        tile_mins = torch.zeros((num_cameras, self.num_gaussians, 2), dtype=torch.int32, device=self.device)
+        tile_maxs = torch.zeros((num_cameras, self.num_gaussians, 2), dtype=torch.int32, device=self.device)
+
+        wp.launch(
+            project_cull_and_count_kernel,
+            dim=[num_cameras, self.num_gaussians],
+            inputs=[
+                wp.from_torch(self.means, dtype=wp.vec3),
+                wp.from_torch(self.quats.roll(-1, 1), dtype=wp.quat), # wxyz -> xyzw
+                wp.from_torch(self.scales, dtype=wp.vec3),
+                wp.from_torch(self.opacities, dtype=wp.float32),
+                wp.from_torch(Ks, dtype=wp.mat33),
+                wp.from_torch(camera_positions, dtype=wp.vec3),
+                wp.from_torch(camera_quats.roll(-1, 1), dtype=wp.quat), # wxyz -> xyzw
+                width,
+                height,
+                tile_size,
+            ],
+            outputs=[
+                wp.from_torch(means_camera, dtype=wp.vec3),
+                wp.from_torch(means_screen, dtype=wp.vec2),
+                wp.from_torch(cov3ds_world, dtype=wp.mat33),
+                wp.from_torch(cov2ds_screen, dtype=wp.mat22),
+                wp.from_torch(bbox_mins, dtype=wp.vec2),
+                wp.from_torch(bbox_maxs, dtype=wp.vec2),
+                wp.from_torch(tiles_touched, dtype=wp.int32),
+                wp.from_torch(tile_mins, dtype=wp.vec2i),
+                wp.from_torch(tile_maxs, dtype=wp.vec2i),
+            ],
+        )
+        image = torch.zeros((num_cameras, height, width, 3), device=self.device)
+        # we visualize the gaussians by sampling M points from the gaussian and projecting them to the screen
+        M = 128
+        visible = tiles_touched[0] > 0
+        print(f"visible gaussians: {visible.nonzero().squeeze(1).tolist()}")
+
+        samples_world = torch.distributions.MultivariateNormal(self.means[visible], cov3ds_world[0][visible]).sample((M,))
+        # samples_world has shape [M, num_gaussians, 3]
+        samples_camera = math_torch.world2camera(
+            samples_world, # [M, num_gaussians, 3]
+            camera_positions.reshape(1, -1, 3),
+            camera_quats.reshape(1, -1, 4),
+        )
+        samples_screen = math_torch.camera2screen(
+            samples_camera, # [M, num_gaussians, 3]
+            Ks.reshape(1, -1, 3, 3),
+        )
+        bboxes = torch.cat([bbox_mins[0], bbox_maxs[0]], dim=1)
+        tile_bboxes = torch.cat([tile_mins[0], tile_maxs[0]], dim=1) * tile_size
+        image[0] = draw_keypoints(image[0], samples_screen.reshape(1, -1, 2), colors="white", radius=2)
+        image[0] = draw_bounding_boxes(image[0], bboxes, colors="blue", width=2)
+        image[0] = draw_bounding_boxes(
+            image[0], tile_bboxes,
+            [f"num_tiles: {t}" for t in tiles_touched[0].tolist()],
+            colors="yellow", width=2, font_size=32,
+        )
+        return image
+
+    
+    @classmethod
+    def debug_scene(cls):
+        means = torch.tensor([
+            [0., 0., 0.],
+            [3., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 1.],
+            [10., 0., 0.], # not in frustum
+        ])
+        quats = torch.tensor([
+            [1., 0., 0., 0.],
+            [1., 0., 0., 0.],
+            [1., 0., 0., 0.],
+            [1., 0., 0., 0.],
+            [1., 0., 0., 0.],
+        ])
+        scales = torch.tensor([
+            [3., 3., 1.],
+            [1., 3., 3.],
+            [4., 1., 1.],
+            [1., 1., 1.],
+            [1., 1., 1.],
+        ]) * 0.1
+        colors = torch.tensor([
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [1., 1., 1.],
+            [1., 1., 1.],
+        ])
+        opacities = torch.exp(-torch.rand(len(means), dtype=torch.float32))
+        return cls(means, quats, scales, colors, opacities, device="cuda")
+
+
+if __name__ == "__main__":
+    server = viser.ViserServer(title="Gaussian Splatting Renderer")
+    gs = GaussianSplattingRenderer.debug_scene()
+
+    def render_fn(camera_state: nerfview.CameraState, render_tab_state: nerfview.RenderTabState):
+        
+        if render_tab_state.preview_render:
+            width = render_tab_state.render_width
+            height = render_tab_state.render_height
+        else:
+            width = render_tab_state.viewer_width
+            height = render_tab_state.viewer_height
+        
+        K = camera_state.get_K([width, height])
+        
+        camera = server.get_clients()[0].camera
+        camera_rot = R.from_quat(camera.wxyz, scalar_first=True)
+        # camera_rot = camera_rot * R.from_rotvec(np.pi * np.array([1., 0., 0.]))
+        camera_position = camera.position
+        camera_quat = camera_rot.as_quat(scalar_first=True)
+        image = gs.render(
+            torch.tensor(camera_position, dtype=torch.float32, device=gs.device).unsqueeze(0),
+            torch.tensor(camera_quat, dtype=torch.float32, device=gs.device).unsqueeze(0),
+            torch.tensor(K, dtype=torch.float32, device=gs.device).unsqueeze(0),
+            width,
+            height,
+        )[0]
+        return image.cpu().numpy()
+
+    viewer = nerfview.Viewer(server, render_fn=render_fn)
+
+
+    while True:
+        time.sleep(0.01)
+
