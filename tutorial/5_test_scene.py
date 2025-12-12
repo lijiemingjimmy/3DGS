@@ -9,6 +9,7 @@ from scipy.spatial.transform import Rotation as R
 from gsplat.rendering import rasterization
 
 from gs_warp.utils import math_torch, math_warp, data
+from gs_warp.utils.vis import draw_bounding_boxes
 
 wp.init()
 
@@ -16,6 +17,7 @@ evaluate_sh = math_warp.make_evaluate_sh(sh_degree=3)
 
 ALPHA_THRESHOLD = 1.0 / 255.0
 RADIUS_CLIP = 3.0
+EPS2D = 0.3
 
 @wp.kernel(enable_backward=False)
 def project_cull_and_count_kernel(
@@ -33,12 +35,12 @@ def project_cull_and_count_kernel(
     # outputs
     means_camera: wp.array(dtype=wp.vec3, ndim=2), # [n_cameras, n_gaussians]
     means_screen: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
-    # cov3ds_world: wp.array(dtype=wp.mat33, ndim=2), # [n_cameras, n_gaussians]
-    # cov2ds_screen: wp.array(dtype=wp.mat22, ndim=2), # [n_cameras, n_gaussians]
+    cov3ds_world: wp.array(dtype=wp.mat33, ndim=2), # [n_cameras, n_gaussians]
+    cov2ds_screen: wp.array(dtype=wp.mat22, ndim=2), # [n_cameras, n_gaussians]
     conics: wp.array(dtype=wp.vec3, ndim=2), # [n_cameras, n_gaussians]
     view_directions: wp.array(dtype=wp.vec3, ndim=2), # [n_cameras, n_gaussians]
-    # bbox_mins: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
-    # bbox_maxs: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
+    bbox_mins: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
+    bbox_maxs: wp.array(dtype=wp.vec2, ndim=2), # [n_cameras, n_gaussians]
     tiles_touched: wp.array(dtype=wp.int32, ndim=2), # [n_cameras, n_gaussians]
     tile_mins: wp.array(dtype=wp.vec2i, ndim=2), # [n_cameras, n_gaussians]
     tile_maxs: wp.array(dtype=wp.vec2i, ndim=2), # [n_cameras, n_gaussians]
@@ -55,15 +57,15 @@ def project_cull_and_count_kernel(
     K = Ks[cid]
     fx = K[0, 0]
     fy = K[1, 1]
-    tan_half_fov_x = wp.atan(wp.float32(width) / (2.0 * fx))
-    tan_half_fov_y = wp.atan(wp.float32(height) / (2.0 * fy))
+    tan_half_fov_x = wp.float32(width) / (2.0 * fx)
+    tan_half_fov_y = wp.float32(height) / (2.0 * fy)
 
     cov3d_world = math_warp.compute_cov3d_world(quat, scale)
     cov3d_camera = wp.transpose(camera_mat) @ cov3d_world @ camera_mat
     mean_camera = wp.quat_rotate_inv(camera_quat, mean_world - camera_position)
 
     # beyond near/far plane
-    if mean_camera.z < 0.2 or mean_camera.z > 50.0:
+    if mean_camera.z < 0.01 or mean_camera.z > 1e10:
         tiles_touched[cid, gid] = 0
         return
     
@@ -80,8 +82,14 @@ def project_cull_and_count_kernel(
     
     means_camera[cid, gid] = mean_camera
     means_screen[cid, gid] = mean_screen
-    # cov3ds_world[cid, gid] = cov3d_world
-    # cov2ds_screen[cid, gid] = cov2d_screen
+    cov3ds_world[cid, gid] = cov3d_world
+    cov2ds_screen[cid, gid] = cov2d_screen
+
+    # det_orig = cov2d_screen[0, 0] * cov2d_screen[1, 1] - cov2d_screen[0, 1] * cov2d_screen[1, 0]
+    # cov2d_screen[0, 0] += 10.0
+    # cov2d_screen[1, 1] += 10.0
+    # det_blur = cov2d_screen[0, 0] * cov2d_screen[1, 1] - cov2d_screen[0, 1] * cov2d_screen[1, 0]
+    # compensation = wp.sqrt(wp.max(0.0, det_orig / det_blur))
 
     # method 3: with opacity awareness, even tighter
     extend = 3.33
@@ -96,8 +104,8 @@ def project_cull_and_count_kernel(
     
     bbox_min = mean_screen - wp.vec2(radius_x, radius_y)
     bbox_max = mean_screen + wp.vec2(radius_x, radius_y)
-    # bbox_mins[cid, gid] = bbox_min
-    # bbox_maxs[cid, gid] = bbox_max
+    bbox_mins[cid, gid] = bbox_min
+    bbox_maxs[cid, gid] = bbox_max
 
     if (mean_screen.x + radius_x <= 0 
         or mean_screen.x - radius_x >= width 
@@ -119,7 +127,9 @@ def project_cull_and_count_kernel(
     tile_mins[cid, gid] = wp.vec2i(tile_x_start, tile_y_start)
     tile_maxs[cid, gid] = wp.vec2i(tile_x_end, tile_y_end)
 
-    conics[cid, gid] = math_warp.compute_conics(cov2d_screen)
+    cov2d_inv = wp.inverse(cov2d_screen)
+    conics[cid, gid] = wp.vec3(cov2d_inv[0, 0], cov2d_inv[0, 1], cov2d_inv[1, 1])
+    # conics[cid, gid] = math_warp.compute_conics(cov2d_screen)
     # used for spherical harmonics evaluation
     # note that this is the world-frame view direction
     view_directions[cid, gid] = wp.normalize(mean_world - camera_position)
@@ -179,6 +189,7 @@ def render_kernel(
     tile_size: int,
     # outputs
     results: wp.array(dtype=wp.vec3, ndim=3), # [num_cameras, height, width]
+    results_alpha: wp.array(dtype=wp.float32, ndim=3), # [num_cameras, height, width]
 ):
     cid, pid_y, pid_x = wp.tid()
     
@@ -196,6 +207,7 @@ def render_kernel(
 
     if count < 0:
         results[cid, pid_y, pid_x] = wp.vec3(0., 0., 0.)
+        results_alpha[cid, pid_y, pid_x] = 0.0
         return
     
     T = wp.float32(1.0) # transmittance
@@ -208,20 +220,23 @@ def render_kernel(
         view_direction = view_directions[cid, gid]
         mean_screen = means_screen[cid, gid]
 
-        xy = wp.vec2(wp.float32(pid_x), wp.float32(pid_y))
+        xy = wp.vec2(wp.float32(pid_x) + 0.5, wp.float32(pid_y) + 0.5)
         value = math_warp.evaluate_gaussian(xy - mean_screen, conics[cid, gid])
         
         alpha = wp.min(0.999, opacity * value)
         if alpha < ALPHA_THRESHOLD:
             continue
 
+        next_T = T * (1.0 - alpha)
+        if next_T <= 1e-4:
+            break
+
         color_sh = evaluate_sh(view_direction, sh_coeffs[gid]) + wp.vec3(0.5, 0.5, 0.5)
         pixel_color += color_sh * alpha * T
-        T *= (1.0 - alpha)
-        if T <= 1e-4:
-            break
+        T = next_T
     
     results[cid, pid_y, pid_x] = pixel_color
+    results_alpha[cid, pid_y, pid_x] = 1.0 - T
 
 
 class GaussianSplattingRenderer:
@@ -269,15 +284,16 @@ class GaussianSplattingRenderer:
         
         means_camera = torch.zeros((num_cameras, self.num_gaussians, 3), device=self.device)
         means_screen = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
-        # cov3ds_world = torch.zeros((num_cameras, self.num_gaussians, 3, 3), device=self.device)
-        # cov2ds_screen = torch.zeros((num_cameras, self.num_gaussians, 2, 2), device=self.device)
+        cov3ds_world = torch.zeros((num_cameras, self.num_gaussians, 3, 3), device=self.device)
+        cov2ds_screen = torch.zeros((num_cameras, self.num_gaussians, 2, 2), device=self.device)
         conics = torch.zeros((num_cameras, self.num_gaussians, 3), device=self.device)
         view_directions = torch.zeros((num_cameras, self.num_gaussians, 3), device=self.device)
-        # bbox_mins = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
-        # bbox_maxs = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
+        bbox_mins = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
+        bbox_maxs = torch.zeros((num_cameras, self.num_gaussians, 2), device=self.device)
         tiles_touched = torch.zeros((num_cameras, self.num_gaussians), dtype=torch.int32, device=self.device)
         tile_starts = torch.zeros((num_cameras, self.num_gaussians, 2), dtype=torch.int32, device=self.device)
         tile_ends = torch.zeros((num_cameras, self.num_gaussians, 2), dtype=torch.int32, device=self.device)
+
 
         wp.launch(
             project_cull_and_count_kernel,
@@ -297,12 +313,12 @@ class GaussianSplattingRenderer:
             outputs=[
                 wp.from_torch(means_camera, dtype=wp.vec3, return_ctype=True),
                 wp.from_torch(means_screen, dtype=wp.vec2, return_ctype=True),
-                # wp.from_torch(cov3ds_world, dtype=wp.mat33, return_ctype=True),
-                # wp.from_torch(cov2ds_screen, dtype=wp.mat22, return_ctype=True),
+                wp.from_torch(cov3ds_world, dtype=wp.mat33, return_ctype=True),
+                wp.from_torch(cov2ds_screen, dtype=wp.mat22, return_ctype=True),
                 wp.from_torch(conics, dtype=wp.vec3, return_ctype=True),
                 wp.from_torch(view_directions, dtype=wp.vec3, return_ctype=True),
-                # wp.from_torch(bbox_mins, dtype=wp.vec2, return_ctype=True),
-                # wp.from_torch(bbox_maxs, dtype=wp.vec2, return_ctype=True),
+                wp.from_torch(bbox_mins, dtype=wp.vec2, return_ctype=True),
+                wp.from_torch(bbox_maxs, dtype=wp.vec2, return_ctype=True),
                 wp.from_torch(tiles_touched, dtype=wp.int32, return_ctype=True),
                 wp.from_torch(tile_starts, dtype=wp.vec2i, return_ctype=True),
                 wp.from_torch(tile_ends, dtype=wp.vec2i, return_ctype=True),
@@ -358,10 +374,9 @@ class GaussianSplattingRenderer:
         lookup = torch.full((num_cameras * num_tiles, 2), -1, dtype=torch.int32, device=self.device)
         lookup[unique_tile_indices, 0] = gaussian_starts
         lookup[unique_tile_indices, 1] = gaussian_counts.to(torch.int32)
-
-        print("max gaussian counts per tile:", gaussian_counts.max().item())
         
         results_rgb = torch.zeros((num_cameras, height, width, 3), device=self.device)
+        results_alpha = torch.zeros((num_cameras, height, width, 1), device=self.device)
         wp.launch(
             render_kernel,
             dim=[num_cameras, height, width],
@@ -379,9 +394,10 @@ class GaussianSplattingRenderer:
             ],
             outputs=[
                 wp.from_torch(results_rgb, dtype=wp.vec3, return_ctype=True),
+                wp.from_torch(results_alpha, dtype=wp.float32, return_ctype=True),
             ],
         )
-        return results_rgb[0]
+        return results_rgb[0], results_alpha[0]
     
     @classmethod
     def debug_scene(cls, seed: int = 42):
@@ -453,7 +469,7 @@ if __name__ == "__main__":
         
         image = torch.zeros((height, width, 3), device=gs.device)
 
-        image_ours = gs.render(
+        image_ours, alpha_ours = gs.render(
             torch.tensor(camera_position, dtype=torch.float32, device=gs.device).unsqueeze(0),
             torch.tensor(camera_quat, dtype=torch.float32, device=gs.device).unsqueeze(0),
             torch.tensor(K, dtype=torch.float32, device=gs.device).unsqueeze(0),
@@ -461,8 +477,9 @@ if __name__ == "__main__":
             height_half,
         )
         image[:height_half, :width_half] = image_ours
+        image[height_half: height_half+height_half, :width_half] = alpha_ours
 
-        image_gspalt = rasterization(
+        image_gspalt, alpha_gsplat, meta_gsplat = rasterization(
             means=gs.means,
             quats=gs.quats,
             scales=gs.scales,
@@ -473,8 +490,11 @@ if __name__ == "__main__":
             width=width_half,
             height=height_half,
             sh_degree=gs.sh_degree,
-        )[0]
+            radius_clip=RADIUS_CLIP,
+            packed=False
+        )
         image[:height_half, width_half: width_half+width_half] = image_gspalt
+        image[height_half: height_half+height_half, width_half: width_half+width_half] = alpha_gsplat
 
         return image.cpu().numpy()
 

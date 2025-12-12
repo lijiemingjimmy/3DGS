@@ -72,6 +72,7 @@ def load_ply_gaussians(ply_path: Path):
 
     # Load rotations
     quats = np.stack([v['rot_0'], v['rot_1'], v['rot_2'], v['rot_3']], axis=-1, dtype=np.float32)
+    quats = quats / np.linalg.norm(quats, axis=-1, keepdims=True)
 
     SH_C0 = 0.28209479177387814
     colors_viser = np.stack([v['f_dc_0'], v['f_dc_1'], v['f_dc_2']], axis=1, dtype=np.float32)
